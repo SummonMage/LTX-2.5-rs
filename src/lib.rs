@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use candle_core::{DType, Device, Tensor, safetensors::Load};
+use candle_core::{DType, Tensor, safetensors::Load};
 use safetensors::SafeTensors;
 use mage_inference::candle09::{self, Linear};
 use std::{collections::HashMap, sync::Mutex};
@@ -41,7 +41,7 @@ impl<'a> Weights<'a> {
 
     pub fn get(&self, name: &str) -> Result<Tensor> {
         let tensor = self.tensors.tensor(name).with_context(|| format!("missing {name}"))?;
-        Ok(tensor.load(&Device::Cpu)?.to_dtype(DType::F32)?)
+        Ok(tensor.load(&candle09::device()?)?.to_dtype(DType::F32)?)
     }
 
     pub fn linear(&self, x: &Tensor, prefix: &str) -> Result<Tensor> {
@@ -66,13 +66,9 @@ impl<'a> Weights<'a> {
             return x.contiguous()?.apply(&op).with_context(|| format!("projecting {prefix}"));
         }
         let weight = self.get(&format!("{prefix}.weight"))?;
-        let y = x.contiguous()?.matmul(&weight.t()?).with_context(|| format!("projecting {prefix}"))?;
         let bias = format!("{prefix}.bias");
-        if self.has(&bias) {
-            Ok(y.broadcast_add(&self.get(&bias)?)?)
-        } else {
-            Ok(y)
-        }
+        let bias = self.has(&bias).then(|| self.get(&bias)).transpose()?;
+        x.contiguous()?.apply(&Linear::dense(weight, bias)).with_context(|| format!("projecting {prefix}"))
     }
 }
 

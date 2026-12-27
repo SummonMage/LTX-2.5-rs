@@ -1,7 +1,10 @@
 //! LTX 2.5 distilled, video branch. Batch one, `[tokens, channels]` internally.
 use crate::Weights;
 use anyhow::{Context, Result, ensure};
-use candle_core::{Device, Tensor, D};
+use candle_core::{Tensor, D};
+#[cfg(test)]
+use candle_core::Device;
+use mage_inference::candle09;
 use mage_inference::noise::Noise;
 use serde_json::Value;
 
@@ -36,7 +39,7 @@ impl Rope {
                 }
             }
         }
-        let phase = Tensor::from_vec(angles, (coords.len(), heads, dim / heads / 2), &Device::Cpu)?;
+        let phase = Tensor::from_vec(angles, (coords.len(), heads, dim / heads / 2), &candle09::device()?)?;
         Ok(Self { sin: phase.sin()?, cos: phase.cos()? })
     }
 
@@ -59,18 +62,10 @@ fn attention(w: &Weights, prefix: &str, x: &Tensor, context: &Tensor, heads: usi
     };
     ensure!(heads > 0, "attention has zero heads");
     let q = qk(x, "q")?;
-    let k = qk(context, "k")?.t()?.contiguous()?;
+    let k = qk(context, "k")?;
     let v = linear(context, "to_v")?.reshape((context.dim(0)?, heads, ()))?.transpose(0, 1)?.contiguous()?;
-    let (_, tokens, width) = q.dims3()?;
-    // Bound peak SDPA memory without changing the key/value softmax domain.
-    let mut rows = Vec::new();
-    for start in (0..tokens).step_by(128) {
-        let slice = q.narrow(1, start, (tokens - start).min(128))?.contiguous()?;
-        let scores = (slice.matmul(&k)? / (width as f64).sqrt())?;
-        let probs = candle_nn::ops::softmax_last_dim(&scores)?;
-        rows.push(probs.matmul(&v)?);
-    }
-    let mut out = Tensor::cat(&rows, 1)?.transpose(0, 1)?.contiguous()?;
+    let scale = (q.dim(2)? as f64).sqrt().recip();
+    let mut out = candle09::attention(&q, &k, &v, scale, None, false)?.transpose(0, 1)?.contiguous()?;
     if w.has(&format!("{prefix}.to_gate_logits.weight")) {
         let gates = (candle_nn::ops::sigmoid(&linear(x, "to_gate_logits")?)? * 2.)?;
         out = out.broadcast_mul(&gates.unsqueeze(2)?)?;
@@ -128,7 +123,7 @@ pub fn connect(text: &Weights, model: &Weights, cfg: &Value, states: Vec<Tensor>
 fn timestep(w: &Weights, p: &str, t: f64) -> Result<(Tensor, Tensor)> {
     let phase = (0..128).map(|i| t * 10000_f64.powf(-(i as f64) / 128.));
     let v: Vec<_> = phase.clone().map(|z| z.cos() as f32).chain(phase.map(|z| z.sin() as f32)).collect();
-    let t = Tensor::from_vec(v, (1, 256), &Device::Cpu)?;
+    let t = Tensor::from_vec(v, (1, 256), &candle09::device()?)?;
     let t = w.linear(&t, &format!("{p}.emb.timestep_embedder.linear_1"))?.silu()?;
     let t = w.linear(&t, &format!("{p}.emb.timestep_embedder.linear_2"))?;
     let a = w.linear(&t.silu()?, &format!("{p}.linear"))?;
@@ -245,7 +240,7 @@ pub fn sample(w: &Weights, cfg: &Value, context: &Tensor, grid: Grid, seed: u32)
     let theta = cfg["positional_embedding_theta"].as_f64().unwrap_or(10000.);
     let rope = Rope::new(&grid.positions()?, max, theta, dim, heads)?;
     let denoiser = Denoiser { w, cfg, context, heads, rope };
-    let mut x = Tensor::from_vec(Noise::new(seed).latent(t*h*b*channels), (t*h*b,channels), &Device::Cpu)?;
+    let mut x = Tensor::from_vec(Noise::new(seed).latent(t*h*b*channels), (t*h*b,channels), &candle09::device()?)?;
     let mut rng = Noise::new(seed.wrapping_add(10_000));
     for (i, pair) in SIGMAS.windows(2).enumerate() {
         eprintln!("Distilled video step {}/{}", i+1, SIGMAS.len()-1);

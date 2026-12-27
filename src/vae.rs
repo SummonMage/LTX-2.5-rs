@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use candle_core::{DType, Device, Module, Storage, Tensor};
 use candle_nn::{GroupNorm, LayerNorm, ops::silu};
 use mage_inference::noise::Noise;
+use mage_inference::candle09;
 use serde_json::Value;
 
 #[derive(Clone, Copy)]
@@ -58,9 +59,10 @@ fn conv3d(
     let k = kt * kh * kw * c;
     let filter = kernel.permute((0, 2, 3, 4, 1))?.contiguous()?.reshape((out, k))?.t()?;
     if k == c {
-        return Ok(x.reshape((sites, c))?.matmul(&filter)?.broadcast_add(bias)?.reshape((t, h, w, out))?);
+        return Ok(candle09::matmul(&x.reshape((sites, c))?, &filter)?.broadcast_add(bias)?.reshape((t, h, w, out))?);
     }
-    let (storage, layout) = x.storage_and_layout();
+    let host = x.to_device(&Device::Cpu)?;
+    let (storage, layout) = host.storage_and_layout();
     let Storage::Cpu(cpu) = &*storage else {
         bail!("conv3d requires CPU tensors")
     };
@@ -89,11 +91,11 @@ fn conv3d(
                 }
             }
         }
-        let rows = Tensor::from_vec(patches, (end - begin, k), &Device::Cpu)?;
-        let y = rows.matmul(&filter)?.broadcast_add(bias)?;
+        let rows = Tensor::from_vec(patches, (end - begin, k), x.device())?;
+        let y = candle09::matmul(&rows, &filter)?.broadcast_add(bias)?;
         result.extend(y.flatten_all()?.to_vec1::<f32>()?);
     }
-    Ok(Tensor::from_vec(result, (t, h, w, out), &Device::Cpu)?)
+    Ok(Tensor::from_vec(result, (t, h, w, out), x.device())?)
 }
 
 // Up blocks pack offsets as (time, y, x); the encoder's RGB patchifier
@@ -163,7 +165,7 @@ impl Decoder<'_, '_> {
             let key = format!("{name}.per_channel_scale{i}");
             if self.w.has(&key) {
                 let scale = self.w.get(&key)?.reshape(y.dim(3)?)?;
-                let noise = Tensor::from_vec(self.noise.latent(h * w), (h, w, 1), &Device::Cpu)?;
+                let noise = Tensor::from_vec(self.noise.latent(h * w), (h, w, 1), x.device())?;
                 y = y.broadcast_add(&noise.broadcast_mul(&scale)?)?;
             }
         }
@@ -187,8 +189,8 @@ impl Decoder<'_, '_> {
             let kernel = self.w.get(&format!("{name}.{layer}.weight"))?;
             let bias = self.w.get(&format!("{name}.{layer}.bias"))?;
             let out = kernel.dim(0)?;
-            let y = x.reshape((t * h * w, kernel.dim(1)?))?
-                .matmul(&kernel.reshape((out, kernel.dim(1)?))?.t()?)?;
+            let y = candle09::matmul(&x.reshape((t * h * w, kernel.dim(1)?))?,
+                &kernel.reshape((out, kernel.dim(1)?))?.t()?)?;
             Ok(y.broadcast_add(&bias)?.reshape((t, h * w, out))?)
         };
         let gamma = self.w.get(&format!("{name}.norm.gamma"))?.reshape(c)?;
@@ -196,10 +198,9 @@ impl Decoder<'_, '_> {
         let y = x.broadcast_div(&norm)?.broadcast_mul(&(gamma * (c as f64).sqrt())?)?;
         let qkv = project(y, "to_qkv")?.chunk(3, 2)?;
         let q = qkv[0].contiguous()?;
-        let k = qkv[1].contiguous()?.t()?;
+        let k = qkv[1].contiguous()?;
         let v = qkv[2].contiguous()?;
-        let scores = (q.matmul(&k)? / (c as f64).sqrt())?;
-        let y = candle_nn::ops::softmax_last_dim(&scores)?.matmul(&v)?;
+        let y = candle09::attention(&q, &k, &v, (c as f64).sqrt().recip(), None, false)?;
         Ok((x + project(y, "proj")?.reshape((t, h, w, c))?)?)
     }
 
@@ -243,7 +244,7 @@ fn modulate(x: Tensor, table: Option<&Tensor>, row: usize) -> Result<Tensor> {
 fn time_features(t: f32) -> Result<Tensor> {
     let angles: Vec<_> = (0..128).map(|i| t * (-10000f32.ln() * i as f32 / 128.).exp()).collect();
     let values: Vec<_> = angles.iter().map(|a| a.cos()).chain(angles.iter().map(|a| a.sin())).collect();
-    Ok(Tensor::from_vec(values, (1, 256), &Device::Cpu)?)
+    Ok(Tensor::from_vec(values, (1, 256), &candle09::device()?)?)
 }
 
 /// Decode normalized `[1,C,T,H,W]` latent video to RGB `[1,3,T',H',W']` in [-1,1].
@@ -273,7 +274,7 @@ pub fn decode_seeded(w: &Weights<'_>, latent: &Tensor, seed: u32) -> Result<Tens
     let mut x = latent.squeeze(0)?;
     let time = if cfg["timestep_conditioning"].as_bool().unwrap_or(true) {
         let multiplier = w.get(&format!("{root}.timestep_scale_multiplier"))?.reshape(())?.to_scalar::<f32>()?;
-        let noise = Tensor::from_vec(rng.latent(x.elem_count()), (c, t, h, width), &Device::Cpu)?;
+        let noise = Tensor::from_vec(rng.latent(x.elem_count()), (c, t, h, width), x.device())?;
         x = ((x * 0.875)? + (noise * 0.125)?)?;
         Some(time_features(0.05 * multiplier)?)
     } else {

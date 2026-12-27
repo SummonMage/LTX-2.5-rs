@@ -3,7 +3,10 @@
 
 use crate::Weights;
 use anyhow::{Context, Result, ensure};
-use candle_core::{DType, Device, Tensor};
+use candle_core::{DType, Tensor};
+#[cfg(test)]
+use candle_core::Device;
+use mage_inference::candle09;
 use candle_nn::{ops, rotary_emb};
 use serde_json::Value;
 use tokenizers::Tokenizer;
@@ -53,7 +56,7 @@ fn embeddings(w: &Weights, root: &str, ids: &[u32]) -> Result<Tensor> {
         let start = id as usize * stride;
         rows.extend_from_slice(&table.data()[start..start + stride]);
     }
-    let x = Tensor::from_raw_buffer(&rows, dtype, &[ids.len(), width], &Device::Cpu)?;
+    let x = Tensor::from_raw_buffer(&rows, dtype, &[ids.len(), width], &candle09::device()?)?;
     Ok((x.to_dtype(DType::F32)? * (width as f64).sqrt())?)
 }
 
@@ -118,10 +121,10 @@ impl Attention {
         {
             *f = (theta.powf(-(i as f64) / pairs as f64) / factor) as f32;
         }
-        let pos = Tensor::arange(0f32, n as f32, &Device::Cpu)?.reshape((n, 1))?;
-        let angles = pos.broadcast_mul(&Tensor::from_vec(inv, pairs, &Device::Cpu)?)?;
+        let pos = Tensor::arange(0f32, n as f32, &candle09::device()?)?.reshape((n, 1))?;
+        let angles = pos.broadcast_mul(&Tensor::from_vec(inv, pairs, pos.device())?)?;
         Ok(Self {
-            mask: Tensor::from_vec(mask, (n, n), &Device::Cpu)?,
+            mask: Tensor::from_vec(mask, (n, n), pos.device())?,
             cos: angles.cos()?,
             sin: angles.sin()?,
             tied_kv: kind == FULL && cfg["attention_k_eq_v"] == true,
@@ -160,7 +163,7 @@ impl Attention {
                 project("v")?
             };
             let k = self.rotate(&norm(w, &raw_k, &format!("{p}.k_norm"), eps)?)?;
-            let ones = Tensor::ones(dim, DType::F32, &Device::Cpu)?;
+            let ones = Tensor::ones(dim, DType::F32, raw_v.device())?;
             let v = ops::rms_norm(&raw_v, &ones, eps)?
                 .transpose(0, 1)?
                 .contiguous()?;
@@ -177,14 +180,14 @@ impl Attention {
             groups > 0 && heads % groups == 0,
             "invalid Gemma GQA head counts"
         );
-        // Flatten query heads within each KV group rather than duplicating
-        // keys and values. Gemma 4 uses unit attention scale, not 1/sqrt(d).
-        let grouped = q.reshape((groups, (), dim))?;
-        let logits = grouped
-            .matmul(&k.transpose(1, 2)?)?
-            .reshape((heads, n, n))?;
-        let probs = ops::softmax_last_dim(&logits.broadcast_add(&self.mask)?)?;
-        let out = probs.reshape((groups, (), n))?.matmul(v)?;
+        // Share K/V without duplicating them. Gemma 4 uses unit scale.
+        let grouped = q.reshape((groups, heads / groups, n, dim))?;
+        let mut outputs = Vec::new();
+        for i in 0..heads / groups {
+            let query = grouped.narrow(1, i, 1)?.squeeze(1)?;
+            outputs.push(candle09::attention(&query, k, v, 1., Some(&self.mask), false)?);
+        }
+        let out = Tensor::stack(&outputs, 1)?;
         let out = out
             .reshape((heads, n, dim))?
             .transpose(0, 1)?
