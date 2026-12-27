@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "executable": "ltx-video",
+  "operations": {
+    "ltx-video.generate": {
+      "args": ["--prompt", "$prompt", "--seed", "$seed", "--output", "!result.mp4"],
+      "params": {"prompt": "string", "seed": "u32"}
+    }
+  }
+}

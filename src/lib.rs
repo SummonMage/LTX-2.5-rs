@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Tensor, safetensors::Load};
 use safetensors::SafeTensors;
+use mage_inference::candle09::{self, Linear};
+use std::{collections::HashMap, sync::Mutex};
 use std::path::Path;
 
 pub mod gemma;
@@ -11,6 +13,7 @@ pub mod video;
 pub struct Weights<'a> {
     tensors: SafeTensors<'a>,
     metadata: std::collections::HashMap<String, String>,
+    packed: Mutex<HashMap<String, Linear>>,
 }
 
 impl<'a> Weights<'a> {
@@ -19,6 +22,7 @@ impl<'a> Weights<'a> {
         Ok(Self {
             tensors: SafeTensors::deserialize(data)?,
             metadata: header.metadata().clone().unwrap_or_default(),
+            packed: Mutex::default(),
         })
     }
 
@@ -41,6 +45,26 @@ impl<'a> Weights<'a> {
     }
 
     pub fn linear(&self, x: &Tensor, prefix: &str) -> Result<Tensor> {
+        // Keep gates, conditioning and output layers dense. Never cache a dense fallback.
+        if candle09::enabled() && prefix.contains("transformer_blocks.")
+            && [".to_q", ".to_k", ".to_v", ".to_out.0", ".ff.net.0.proj", ".ff.net.2"]
+                .iter().any(|suffix| prefix.ends_with(suffix))
+        {
+            let cached = self.packed.lock().unwrap().get(prefix).cloned();
+            let op = match cached {
+                Some(op) => op,
+                None => {
+                    let bias = format!("{prefix}.bias");
+                    let bias = self.has(&bias).then(|| self.get(&bias)).transpose()?;
+                    let op = Linear::new(self.get(&format!("{prefix}.weight"))?, bias);
+                    if op.is_packed() {
+                        self.packed.lock().unwrap().insert(prefix.to_owned(), op.clone());
+                    }
+                    op
+                }
+            };
+            return x.contiguous()?.apply(&op).with_context(|| format!("projecting {prefix}"));
+        }
         let weight = self.get(&format!("{prefix}.weight"))?;
         let y = x.contiguous()?.matmul(&weight.t()?).with_context(|| format!("projecting {prefix}"))?;
         let bias = format!("{prefix}.bias");

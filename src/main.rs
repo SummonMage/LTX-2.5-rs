@@ -97,7 +97,9 @@ fn run(args: Args) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    run(Args::parse())
+    let args = Args::parse();
+    let _session = mage_inference::runtime::Session::enter().map_err(anyhow::Error::msg)?;
+    run(args)
 }
 
 #[cfg(test)]
