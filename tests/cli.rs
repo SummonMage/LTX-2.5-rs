@@ -147,9 +147,17 @@ fn local_split_checkpoints_to_mp4() -> Result<()> {
         .arg(dir.path())
         .args(["--prompt", "word", "--seed", "123", "--output"])
         .arg(&output)
-        .env("RAYON_NUM_THREADS", "2");
+        .env("RAYON_NUM_THREADS", "2")
+        .env("MAGE_TRACE", "1");
     let run = cli.output()?;
     ensure!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    if std::env::var("MAGE_BACKEND").as_deref() == Ok("vulkan") {
+        let trace = String::from_utf8_lossy(&run.stderr);
+        ensure!(trace.lines().any(|line| {
+            line.starts_with("MAGE_TRANSFER ")
+                && line.split_whitespace().nth(2).and_then(|n| n.parse::<u64>().ok()) > Some(0)
+        }), "no Vulkan readback: {trace}");
+    }
     let info = Command::new("ffprobe")
         .args(["-v", "error", "-count_frames", "-show_streams", "-of", "json"])
         .arg(&output)
